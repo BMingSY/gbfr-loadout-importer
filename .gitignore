@@ -1,0 +1,9 @@
+# Build output
+GBFR-Loadout-Importer.exe
+frontend/dist/*
+!frontend/dist/.gitkeep
+frontend/node_modules/
+
+# Local tooling
+.DS_Store
+*.log
