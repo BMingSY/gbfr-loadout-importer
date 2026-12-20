@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	appVersion = "v0.1.0"
+	appVersion = "v0.1.2"
 	repoOwner  = "BMingSY"
 	repoName   = "gbfr-loadout-importer"
 )

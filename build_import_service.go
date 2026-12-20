@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	savecodec "github.com/BMingSY/gbfr-loadout-importer/internal/savecodec"
@@ -81,6 +83,10 @@ type buildRemoteCharacter struct {
 	Type string `json:"type"`
 	Slug string `json:"slug"`
 }
+type buildRemoteMasterTrait struct {
+	ID uint32 `json:"id"`
+	On bool   `json:"on"`
+}
 type buildRemotePlayer struct {
 	Character    buildRemoteCharacter     `json:"character"`
 	StyleName    string                   `json:"styleName"`
@@ -89,10 +95,7 @@ type buildRemotePlayer struct {
 	Summons      []buildRemoteSummon      `json:"summons"`
 	OverMastery  []buildRemoteOverMastery `json:"overMastery"`
 	Skills       []buildRemoteSkill       `json:"skillLoadout"`
-	MasterTraits []struct {
-		ID uint32 `json:"id"`
-		On bool   `json:"on"`
-	} `json:"masterTraits"`
+	MasterTraits []buildRemoteMasterTrait `json:"masterTraits"`
 }
 type buildRemoteResponse struct {
 	Player buildRemotePlayer `json:"player"`
@@ -101,6 +104,70 @@ type buildRemoteResponse struct {
 var buildURLPattern = regexp.MustCompile(`/build/([^/]+)/([0-9]+)-([0-9]+)`)
 
 func buildHash(value uint32) string { return fmt.Sprintf("%08X", value) }
+
+// The website also sends branch roots and 100-MSP rank cards. The embedded
+// map contains only selectable 50-MSP nodes that belong in the save's 3007
+// vector.
+//
+//go:embed internal/savecodec/data/master_trait_map.json
+var masterTraitMapJSON []byte
+
+var (
+	masterTraitMapOnce sync.Once
+	masterTraitMap     map[string]map[string]string
+	masterTraitMapErr  error
+)
+
+func loadMasterTraitMap() (map[string]map[string]string, error) {
+	masterTraitMapOnce.Do(func() {
+		var payload struct {
+			Nodes map[string]map[string]string `json:"nodes"`
+		}
+		if err := json.Unmarshal(masterTraitMapJSON, &payload); err != nil {
+			masterTraitMapErr = fmt.Errorf("专精映射表无效: %w", err)
+			return
+		}
+		masterTraitMap = payload.Nodes
+	})
+	return masterTraitMap, masterTraitMapErr
+}
+
+func resolveWebsiteMastery(player buildRemotePlayer) ([]string, int, error) {
+	if len(player.MasterTraits) == 0 {
+		return []string{}, 0, nil
+	}
+	mapping, err := loadMasterTraitMap()
+	if err != nil {
+		return nil, 0, err
+	}
+	character := strings.ToLower(strings.TrimSpace(player.Character.Type))
+	byID, ok := mapping[character]
+	if !ok {
+		return nil, 0, fmt.Errorf("角色 %s 没有可用的专精映射表", player.Character.Type)
+	}
+	hashes := make([]string, 0, 50)
+	seen := make(map[string]struct{}, 50)
+	ignored := 0
+	for _, trait := range player.MasterTraits {
+		if !trait.On {
+			continue
+		}
+		mapped, exists := byID[fmt.Sprintf("%08x", trait.ID)]
+		if !exists {
+			ignored++
+			continue
+		}
+		if _, exists := seen[mapped]; exists {
+			return nil, 0, fmt.Errorf("网站专精映射产生重复节点 %s", mapped)
+		}
+		seen[mapped] = struct{}{}
+		hashes = append(hashes, mapped)
+	}
+	if len(hashes) > 50 {
+		return nil, 0, fmt.Errorf("网站专精节点超过存档上限 50 个")
+	}
+	return hashes, ignored, nil
+}
 
 func fetchRemoteBuildURL(raw string) (buildRemoteResponse, error) {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
@@ -156,12 +223,16 @@ func fetchRemoteBuildURL(raw string) (buildRemoteResponse, error) {
 	return result, nil
 }
 
-func buildShareFromRemote(player buildRemotePlayer, charaHash string) savecodec.LoadoutShare {
+func buildShareFromRemote(player buildRemotePlayer, charaHash string) (savecodec.LoadoutShare, int, error) {
+	masteryHashes, ignoredMastery, err := resolveWebsiteMastery(player)
+	if err != nil {
+		return savecodec.LoadoutShare{}, 0, err
+	}
 	share := savecodec.LoadoutShare{
 		Format: "gbfr-loadout", Version: 4, CharaHash: charaHash, OwnerCode: strings.ToUpper(strings.TrimSpace(player.Character.Type)),
 		CharaName: player.Character.Name, Name: player.StyleName,
 		WeaponHash: buildHash(player.Weapon.ID), WeaponName: player.Weapon.Name,
-		MasteryHashes: []string{},
+		MasteryHashes: masteryHashes,
 	}
 	for index, sigil := range player.Sigils {
 		slot := index
@@ -195,7 +266,7 @@ func buildShareFromRemote(player buildRemotePlayer, charaHash string) savecodec.
 	for len(share.OverLimit) < 4 {
 		share.OverLimit = append(share.OverLimit, savecodec.LoadoutShareOverLimit{Index: len(share.OverLimit)})
 	}
-	return share
+	return share, ignoredMastery, nil
 }
 
 func buildFindCharacter(groups []savecodec.CharacterLoadouts, player buildRemotePlayer) *savecodec.CharacterLoadouts {
@@ -225,16 +296,21 @@ func (s *BuildURLImportService) ConvertBuildURL(rawURL string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	share := buildShareFromRemote(remote.Player, "")
+	share, ignoredMastery, err := buildShareFromRemote(remote.Player, "")
+	if err != nil {
+		return "", err
+	}
 	portable, err := json.Marshal(share)
 	if err != nil {
 		return "", err
 	}
 	result := struct {
-		Character buildRemoteCharacter   `json:"character"`
-		Share     savecodec.LoadoutShare `json:"share"`
-		ShareJSON string                 `json:"shareJson"`
-	}{Character: remote.Player.Character, Share: share, ShareJSON: string(portable)}
+		Character      buildRemoteCharacter   `json:"character"`
+		Share          savecodec.LoadoutShare `json:"share"`
+		ShareJSON      string                 `json:"shareJson"`
+		MasterySynced  int                    `json:"masterySynced"`
+		MasteryIgnored int                    `json:"masteryIgnored"`
+	}{Character: remote.Player.Character, Share: share, ShareJSON: string(portable), MasterySynced: len(share.MasteryHashes), MasteryIgnored: ignoredMastery}
 	encoded, err := json.Marshal(result)
 	if err != nil {
 		return "", err
@@ -265,7 +341,10 @@ func (s *BuildURLImportService) PreviewBuildURL(savePath, rawURL string) (string
 	if err != nil {
 		return "", err
 	}
-	share := buildShareFromRemote(remote.Player, character.CharaHash)
+	share, ignoredMastery, err := buildShareFromRemote(remote.Player, character.CharaHash)
+	if err != nil {
+		return "", err
+	}
 	payload, err := json.Marshal(share)
 	if err != nil {
 		return "", err
@@ -275,11 +354,8 @@ func (s *BuildURLImportService) PreviewBuildURL(savePath, rawURL string) (string
 		return "", err
 	}
 	masteryWarning := ""
-	for _, trait := range remote.Player.MasterTraits {
-		if trait.On {
-			masteryWarning = "网站的 masterTraits 是前端效果 ID，不能安全转换为存档专精节点。工具会保留目标槽已有专精。"
-			break
-		}
+	if len(share.MasteryHashes) > 0 {
+		masteryWarning = fmt.Sprintf("已同步 %d 个可选专精节点。网站的 %d 个根节点或 100 点专精卡由游戏自动计算，不直接写入存档。", len(share.MasteryHashes), ignoredMastery)
 	}
 	result := buildPreviewPayload{Character: character, Groups: groups, Context: context, Share: share, ShareJSON: string(payload), Draft: draft, MasteryWarning: masteryWarning}
 	encoded, err := json.Marshal(result)
@@ -314,14 +390,6 @@ func (s *BuildURLImportService) ApplyBuildPreview(savePath, previewJSON, outputP
 		return "", fmt.Errorf("没有空的配装槽，请选择目标槽位")
 	}
 	mastery := append([]string(nil), preview.Draft.MasteryHashes...)
-	if len(mastery) == 0 {
-		for _, source := range preview.Context.MasterySources {
-			if source.UnitID == targetUnitID {
-				mastery = append(mastery, source.NodeHashes...)
-				break
-			}
-		}
-	}
 	write := savecodec.LoadoutWrite{
 		UnitID: targetUnitID, ExpectCharaHash: preview.Character.CharaHash, Op: "write", Name: preview.Share.Name,
 		WeaponSlotID: preview.Draft.WeaponSlotID, SigilSlotIDs: preview.Draft.SigilSlotIDs, SkillHashes: preview.Draft.SkillHashes,
