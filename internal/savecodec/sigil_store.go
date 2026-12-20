@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/cespare/xxhash/v2"
-	"golang.org/x/sys/windows"
 )
 
 const (
@@ -603,15 +602,7 @@ func (s *SaveData) Write(path string) error {
 }
 
 func replaceFileAtomic(source, destination string) error {
-	from, err := windows.UTF16PtrFromString(source)
-	if err != nil {
-		return err
-	}
-	to, err := windows.UTF16PtrFromString(destination)
-	if err != nil {
-		return err
-	}
-	return windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+	return replaceFileAtomicPlatform(source, destination)
 }
 
 func (s *SaveData) LastBackupPath() string { return s.lastBackupPath }

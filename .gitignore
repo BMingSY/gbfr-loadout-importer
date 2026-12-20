@@ -7,3 +7,5 @@ frontend/node_modules/
 # Local tooling
 .DS_Store
 *.log
+build/
+frontend/package.json.md5
